@@ -1,6 +1,7 @@
 import os
 import io
 import streamlit as st
+import streamlit.components.v1 as components
 import numpy as np
 import pandas as pd
 from scipy.io import wavfile
@@ -10,6 +11,7 @@ from core.vad_preprocessor import PausePreservingVAD
 from core.calibration_guard import CalibrationGuard
 from core.selective_engine import SelectiveTranscriptionEngine
 from core.real_whisper_engine import RealFewDSREngine
+from core.waveform_player import generate_player_html
 
 # -------------------------------------------------------------
 # PAGE CONFIGURATION
@@ -269,6 +271,70 @@ with tab1:
 
         st.markdown("---")
         sel_res = selective_engine.process_tokens(res["fewdsr_tokens"], custom_tau=tau_val)
+
+        # Compute precise time bounds for tokens to synchronize with audio waveform playback
+        tot_dur_s = len(audio_16k) / 16000.0
+        mask = vad_res["speech_mask"]
+        speech_segments = []
+        in_s = False
+        s_start = 0.0
+        for idx, flag in enumerate(mask):
+            t_sec = idx / 16000.0
+            if flag and not in_s:
+                in_s = True
+                s_start = t_sec
+            elif not flag and in_s:
+                in_s = False
+                if t_sec - s_start >= 0.10:
+                    speech_segments.append((s_start, t_sec))
+        if in_s:
+            speech_segments.append((s_start, tot_dur_s))
+        if not speech_segments:
+            speech_segments = [(0.0, tot_dur_s)]
+
+        word_weights = [max(len(t["word"]), 2) for t in res["fewdsr_tokens"]] if res["fewdsr_tokens"] else [1]
+        total_w = sum(word_weights)
+        tot_speech_time = sum(e - s for s, e in speech_segments)
+
+        timed_tokens = []
+        seg_idx = 0
+        curr_t = speech_segments[0][0]
+        for i, t in enumerate(res["fewdsr_tokens"]):
+            frac = word_weights[i] / float(total_w)
+            dur = frac * tot_speech_time
+            seg_s, seg_e = speech_segments[seg_idx]
+            if curr_t + dur > seg_e and seg_idx < len(speech_segments) - 1:
+                seg_idx += 1
+                curr_t = speech_segments[seg_idx][0]
+            start_t = round(curr_t, 2)
+            end_t = round(min(curr_t + dur, tot_dur_s), 2)
+            curr_t = end_t
+            timed_tokens.append({
+                "word": t["word"],
+                "start": start_t,
+                "end": end_t,
+                "calibrated_conf": t["calibrated_conf"],
+                "delta_margin": t["delta_margin"],
+                "grounded": t["grounded"],
+                "top_l": t["top_l"],
+                "null_l": t["null_l"],
+                "raw_conf": t["raw_conf"]
+            })
+
+        st.subheader("🔊 Live Synchronized Audio Waveform & Real-Time Token Visualizer")
+        player_html = generate_player_html(
+            audio_data=audio_16k,
+            sample_rate=16000,
+            timed_tokens=timed_tokens,
+            preserved_pauses=vad_res["preserved_pauses"],
+            baseline_text=res["baseline_output"],
+            fewdsr_text=sel_res["transcription_text"],
+            baseline_wer=res["baseline_wer"],
+            fewdsr_wer=res["fewdsr_wer"],
+            coverage=sel_res["coverage_percent"],
+            audio_bytes=audio_bytes_for_player
+        )
+        components.html(player_html, height=480, scrolling=False)
 
         st.subheader("⚖️ Real Live Inference: Zero-Shot Baseline vs FewDSR Pipeline")
         c_base, c_few = st.columns(2)
